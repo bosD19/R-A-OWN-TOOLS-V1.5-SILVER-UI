@@ -1,0 +1,132 @@
+
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Build variant"
+        type: choice
+        options:
+          - lean
+          - decode
+          - full
+        default: full
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev cmake libffi-dev libssl-dev automake libltdl-dev build-essential
+
+      - name: Install Python tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install "buildozer==1.5.0" "cython<3" virtualenv setuptools wheel pillow numpy
+
+      - name: Choose build spec
+        run: |
+          case "${{ github.event.inputs.variant }}" in
+            full) cp buildozer.spec.full buildozer.spec ;;
+            decode) cp buildozer.spec.decode buildozer.spec ;;
+          esac
+
+      - name: Check Python files
+        run: |
+          python3 -m py_compile main.py nba2k20/roster_core.py
+
+      - name: Bake license defaults
+        run: |
+          python3 tools/bake_license_defaults.py .
+
+      - name: Protect source
+        run: |
+          python3 tools/protect_source.py main.py cli.py nba2k20
+          python3 -m py_compile main.py cli.py nba2k20/*.py
+
+      - name: Cache Buildozer
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-${{ github.event.inputs.variant || 'decode' }}-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-${{ github.event.inputs.variant || 'decode' }}-
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if buildozer -v android debug 2>&1 | tee -a build.log; then
+              exit 0
+            fi
+            echo "Build attempt $attempt failed. Retrying..."
+            sleep 20
+          done
+          exit 1
+
+      - name: Prepare APK
+        if: success()
+        id: apk
+        run: |
+          V="${{ github.event.inputs.variant || 'decode' }}"
+          APK=$(ls bin/*.apk | head -n1)
+          cp "$APK" "nba2k20tool-${V}.apk"
+          echo "file=nba2k20tool-${V}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${{ github.event.inputs.variant || 'decode' }}"
+          TAG="apk-${V}-latest"
+          gh release delete "$TAG" --cleanup-tag -y || true
+          gh release create "$TAG" "${{ steps.apk.outputs.file }}" \
+            --title "NBA2K20 Tool APK (${V})" \
+            --notes "Automatic APK build" \
+            --prerelease
+
+      - name: Upload APK Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nba2k20tool-apk
+          path: bin/*.apk
+          retention-days: 7
+
+      - name: Show build error
+        if: failure()
+        run: |
+          tail -n 60 build.log
